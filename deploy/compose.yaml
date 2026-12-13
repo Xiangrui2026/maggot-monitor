@@ -15,6 +15,7 @@ services:
     environment:
       INTERFACE: eth0
     volumes:
+      - ./data:/data
       - /proc/stat:/host/stat:ro
       - /proc/loadavg:/host/loadavg:ro
       - /proc/meminfo:/host/meminfo:ro

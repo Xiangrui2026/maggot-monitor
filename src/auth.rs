@@ -7,6 +7,9 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 const CLIENT: &str = "status";
+#[cfg(test)]
+#[path = "management_test.rs"]
+mod management_test;
 const CALLBACK: &str = "https://status.shitpool.click/callback";
 const SID: &str = "__Host-monitor";
 const FLOW: &str = "__Host-login";
@@ -27,7 +30,7 @@ pub struct Store {
     flows: HashMap<String, Flow>,
     sessions: HashMap<String, Session>,
 }
-fn random() -> String {
+pub fn random() -> String {
     B64.encode(rand::random::<[u8; 32]>())
 }
 fn cookie(h: &HeaderMap, key: &str) -> String {
@@ -159,6 +162,16 @@ async fn exchange(s: &App, flow: Flow, code: String) -> anyhow::Result<Session> 
         until: now() + 1800,
     })
 }
+pub async fn permitted(s: &App, sub: &str) -> Result<bool, Status> {
+    sqlx::query_scalar("SELECT monitor.allowed($1)")
+        .bind(sub)
+        .fetch_one(&s.db)
+        .await
+        .map_err(|_| Status::SERVICE_UNAVAILABLE)
+}
+pub fn candidate(h: &HeaderMap) -> bool {
+    !cookie(h, SID).is_empty()
+}
 pub async fn allowed(s: &App, sub: &str, sid: &str) -> Result<bool, Status> {
     let (permission, active) = tokio::try_join!(
         sqlx::query_scalar::<_, bool>("SELECT monitor.allowed($1)")
@@ -184,7 +197,13 @@ pub async fn callback(State(s): State<App>, h: HeaderMap, Query(q): Query<Callba
     };
     match allowed(&s, &session.sub, &session.sid).await {
         Ok(true) => {}
-        Ok(false) => return message(Status::FORBIDDEN),
+        Ok(false) => {
+            s.auth.lock().unwrap().sessions.remove(&cookie(&h, SID));
+            let mut r = Redirect::to("/?denied").into_response();
+            set(&mut r, SID, "", 0);
+            set(&mut r, FLOW, "", 0);
+            return r;
+        }
         Err(st) => return message(st),
     }
     let id = random();
@@ -199,7 +218,7 @@ pub async fn callback(State(s): State<App>, h: HeaderMap, Query(q): Query<Callba
     set(&mut r, FLOW, "", 0);
     r
 }
-pub async fn check(s: &App, h: &HeaderMap) -> Result<(), Status> {
+pub async fn check(s: &App, h: &HeaderMap) -> Result<String, Status> {
     let id = cookie(h, SID);
     let v = s
         .auth
@@ -214,14 +233,14 @@ pub async fn check(s: &App, h: &HeaderMap) -> Result<(), Status> {
         s.auth.lock().unwrap().sessions.remove(&id);
         return Err(Status::FORBIDDEN);
     }
-    Ok(())
+    Ok(v.sub)
 }
 pub async fn logout(State(s): State<App>, h: HeaderMap) -> Result<Response, Status> {
     if h.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(ORIGIN) {
         return Err(Status::FORBIDDEN);
     }
     s.auth.lock().unwrap().sessions.remove(&cookie(&h, SID));
-    let mut r = Redirect::to("https://iam.shitpool.click/").into_response();
+    let mut r = Redirect::to("/").into_response();
     set(&mut r, SID, "", 0);
     Ok(r)
 }

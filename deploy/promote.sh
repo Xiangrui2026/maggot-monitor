@@ -21,6 +21,7 @@ if [[ $previous == "$REVISION" ]]; then
   exit 0
 fi
 install -d -m 0755 empty
+install -d -m 0700 -o 65532 -g 65532 data
 work=$(mktemp -d)
 trap 'rm -f "$work/monitor" "$work/checks.json"; rmdir "$work"' EXIT
 for file in monitor checks.json; do

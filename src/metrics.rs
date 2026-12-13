@@ -1,54 +1,39 @@
 use super::*;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{collections::VecDeque, fs, time::Instant};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
-#[derive(Clone, Deserialize)]
-pub struct Check {
-    name: String,
-    #[serde(flatten)]
-    probe: Probe,
-}
-#[derive(Clone, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum Probe {
-    Http { url: String },
-    Tcp { address: String },
-    Database,
-}
-pub fn config() -> anyhow::Result<Vec<Check>> {
-    let checks: Vec<Check> = serde_json::from_slice(&fs::read("/checks.json")?)?;
-    anyhow::ensure!((1..=32).contains(&checks.len()));
-    for (i, c) in checks.iter().enumerate() {
-        anyhow::ensure!(
-            !c.name.trim().is_empty()
-                && c.name.len() <= 90
-                && !checks[..i].iter().any(|x| x.name == c.name)
-        );
-        if let Probe::Http { url } = &c.probe {
-            let u = reqwest::Url::parse(url)?;
-            anyhow::ensure!(
-                matches!(u.scheme(), "http" | "https")
-                    && u.username().is_empty()
-                    && u.password().is_none()
-            );
-        }
-    }
-    Ok(checks)
-}
+use crate::registry::{Check, Probe};
+use std::collections::HashMap;
 async fn measure(s: &App, c: &Check) -> Option<u64> {
     let start = Instant::now();
     let ok = timeout(Duration::from_secs(3), async {
-        match &c.probe {
-            Probe::Http { url } => s
-                .client
-                .get(url)
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success()),
-            Probe::Tcp { address } => tokio::net::TcpStream::connect(address).await.is_ok(),
-            Probe::Database => sqlx::query("SELECT 1").execute(&s.db).await.is_ok(),
+        let probe = &c.input.probe;
+        if matches!(probe, Probe::Database) {
+            return sqlx::query("SELECT 1").execute(&s.db).await.is_ok();
+        }
+        let Some((host, addr)) = probe.resolve().await else {
+            return false;
+        };
+        match probe {
+            Probe::Http { url } => {
+                let Ok(client) = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .resolve(&host, addr)
+                    .build()
+                else {
+                    return false;
+                };
+                client
+                    .get(url)
+                    .send()
+                    .await
+                    .is_ok_and(|r| r.status().is_success())
+            }
+            Probe::Tcp { .. } => tokio::net::TcpStream::connect(addr).await.is_ok(),
+            Probe::Database => unreachable!(),
         }
     })
     .await
@@ -157,17 +142,15 @@ fn host(prev: &mut Option<Counters>) -> Option<Host> {
     *prev = Some(raw);
     Some(v)
 }
-#[derive(Serialize)]
 struct Sample {
     t: u64,
-    ms: Vec<Option<u64>>,
+    ms: HashMap<String, Option<u64>>,
     host: Option<Host>,
 }
 #[derive(Default)]
 pub struct History {
     samples: VecDeque<Sample>,
     prev: Option<Counters>,
-    names: Vec<String>,
 }
 impl History {
     fn push(&mut self, v: Sample) {
@@ -177,36 +160,66 @@ impl History {
         }
         self.samples.push_back(v)
     }
-    pub fn snapshot(&self, t: u64) -> Value {
-        let latest = self.samples.iter().rev().find(|s| s.host.is_some());
-        json!({"now":t,"names":self.names,"last":latest.map(|x|x.t),
- "host":latest.filter(|x|t.saturating_sub(x.t)<=45).and_then(|x|x.host.as_ref()),"samples":self.samples})
+    pub fn snapshot(&self, t: u64, checks: &[Check], admin: bool) -> Value {
+        let names: Vec<_> = checks.iter().map(|c| &c.input.name).collect();
+        let samples: Vec<_> = self
+            .samples
+            .iter()
+            .map(|s| {
+                // -1 = not monitored, null = attempted but failed. Public samples have no latency.
+                let ms: Vec<_> = checks
+                    .iter()
+                    .map(|c| match s.ms.get(&c.id) {
+                        None => json!(-1),
+                        Some(None) => Value::Null,
+                        Some(Some(ms)) => json!(if admin { *ms } else { 1 }),
+                    })
+                    .collect();
+                if admin {
+                    json!({"t":s.t,"ms":ms,"host":s.host})
+                } else {
+                    json!({"t":s.t,"up":ms})
+                }
+            })
+            .collect();
+        let mut value = json!({"now":t,"names":names,"samples":samples});
+        if admin {
+            let latest = self.samples.iter().rev().find(|s| s.host.is_some());
+            value["last"] = json!(latest.map(|x| x.t));
+            value["host"] = json!(
+                latest
+                    .filter(|x| t.saturating_sub(x.t) <= 45)
+                    .and_then(|x| x.host.as_ref())
+            );
+            value["checks"] = json!(checks);
+        }
+        value
     }
 }
 pub async fn collect(s: &App) {
     let t = now();
     let host = host(&mut s.data.lock().unwrap().prev);
     let mut tasks = tokio::task::JoinSet::new();
-    for (i, c) in s.checks.iter().enumerate() {
+    for c in s.registry.lock().unwrap().catalog.checks.clone() {
         let s = s.clone();
-        let c = c.clone();
-        tasks.spawn(async move { (i, measure(&s, &c).await) });
+        tasks.spawn(async move {
+            let ms = measure(&s, &c).await;
+            (c.id, ms)
+        });
     }
-    let mut ms = vec![None; s.checks.len()];
+    let mut ms = HashMap::new();
     while let Some(r) = tasks.join_next().await {
-        if let Ok((i, m)) = r {
-            ms[i] = m
+        if let Ok((id, m)) = r {
+            ms.insert(id, m);
         }
     }
-    let mut data = s.data.lock().unwrap();
-    data.names = s.checks.iter().map(|c| c.name.clone()).collect();
-    data.push(Sample { t, ms, host })
+    s.data.lock().unwrap().push(Sample { t, ms, host });
 }
 pub async fn run(s: App) {
     let mut timer = interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
-        timer.tick().await;
+        tokio::select! {_=timer.tick()=>{},_=s.refresh.notified()=>{timer.reset();}}
         collect(&s).await
     }
 }
@@ -214,26 +227,33 @@ pub async fn run(s: App) {
 mod tests {
     use super::*;
     #[test]
-    fn bounded_and_expiring() {
+    fn bounded_and_private() {
         let mut h = History::default();
+        let check = Check {
+            id: "one".into(),
+            input: serde_json::from_str(
+                r#"{"name":"demo","kind":"http","url":"https://private.example"}"#,
+            )
+            .unwrap(),
+        };
+        let checks = [check];
         for t in 0..300 {
             h.push(Sample {
                 t,
                 host: Some(Host::default()),
-                ms: vec![None],
+                ms: HashMap::from([("one".into(), Some(789))]),
             })
         }
         assert_eq!(h.samples.len(), 240);
-        assert!(h.snapshot(344)["host"].is_object());
-        assert!(h.snapshot(345)["host"].is_null());
-    }
-    #[test]
-    fn checks_parse() {
-        let c: Vec<Check> = serde_json::from_str(include_str!("../deploy/checks.json")).unwrap();
-        assert!(c.len() >= 3);
-        assert!(
-            serde_json::from_str::<Check>(r#"{"kind":"tcp","address":"db:123","name":"db"}"#)
-                .is_ok()
-        )
+        assert!(h.snapshot(344, &checks, true)["host"].is_object());
+        assert!(h.snapshot(345, &checks, true)["host"].is_null());
+        let public = h.snapshot(300, &checks, false);
+        assert_eq!(public["samples"][0], json!({"t":60,"up":[1]}));
+        for key in ["host", "private.example", "789", "checks", "ms"] {
+            assert!(!public.to_string().contains(key))
+        }
+        let mut renamed = checks;
+        renamed[0].id = "replacement".into();
+        assert_eq!(h.snapshot(300, &renamed, false)["samples"][0]["up"][0], -1);
     }
 }

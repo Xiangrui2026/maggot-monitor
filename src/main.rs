@@ -1,5 +1,6 @@
 mod auth;
 mod metrics;
+mod registry;
 
 use axum::{
     Router,
@@ -19,13 +20,15 @@ const ORIGIN: &str = "https://status.shitpool.click";
 const ISSUER: &str = "https://iam.shitpool.click/identity/realms/maggot-iam";
 type App = Arc<Service>;
 struct Service {
-    checks: Vec<metrics::Check>,
+    registry: Mutex<registry::Registry>,
+    refresh: tokio::sync::Notify,
     db: PgPool,
     identity: PgPool,
     client: reqwest::Client,
     secret: String,
     auth: Mutex<auth::Store>,
     data: Mutex<metrics::History>,
+    public_cache: Mutex<Option<(u64, axum::body::Bytes)>>,
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -33,17 +36,40 @@ fn now() -> u64 {
         .unwrap()
         .as_secs()
 }
-async fn index(State(s): State<App>, h: HeaderMap) -> Response {
-    match auth::check(&s, &h).await {
-        Ok(()) => Html(include_str!("../web/index.html")).into_response(),
-        Err(Status::UNAUTHORIZED) => axum::response::Redirect::to("/login").into_response(),
-        Err(st) => auth::message(st),
-    }
+async fn index(h: HeaderMap) -> Html<String> {
+    Html(
+        include_str!("../web/index.html")
+            .replace("{{session}}", if auth::candidate(&h) { "1" } else { "0" }),
+    )
 }
-async fn api(State(s): State<App>, h: HeaderMap) -> Result<Response, Status> {
+fn snapshot(s: &App, admin: bool) -> serde_json::Value {
+    let catalog = &s.registry.lock().unwrap().catalog;
+    let mut data = s
+        .data
+        .lock()
+        .unwrap()
+        .snapshot(now(), &catalog.checks, admin);
+    if admin {
+        data["tokenUntil"] = serde_json::json!(catalog.token_until())
+    }
+    data
+}
+async fn public(State(s): State<App>) -> Response {
+    // Share only the public projection, and keep the clock fresh for the timeline.
+    let mut cache = s.public_cache.lock().unwrap();
+    let t = now();
+    if cache.as_ref().is_none_or(|(at, _)| *at != t) {
+        *cache = Some((t, serde_json::to_vec(&snapshot(&s, false)).unwrap().into()));
+    }
+    (
+        [("content-type", "application/json")],
+        cache.as_ref().unwrap().1.clone(),
+    )
+        .into_response()
+}
+async fn admin(State(s): State<App>, h: HeaderMap) -> Result<Response, Status> {
     auth::check(&s, &h).await?;
-    let data = s.data.lock().unwrap().snapshot(now());
-    Ok(axum::Json(data).into_response())
+    Ok(axum::Json(snapshot(&s, true)).into_response())
 }
 async fn headers(mut r: Response) -> Response {
     for (name, value) in [
@@ -65,7 +91,12 @@ fn routes(s: App) -> Router {
         .route("/login", get(auth::login))
         .route("/callback", get(auth::callback))
         .route("/logout", post(auth::logout))
-        .route("/api/status", get(api))
+        .route("/api/status", get(public))
+        .route("/api/admin", get(admin))
+        .route("/api/checks", get(registry::list).post(registry::add))
+        .route("/api/checks/{id}", axum::routing::delete(registry::remove))
+        .route("/api/token", post(registry::token).delete(registry::token))
+        .layer(axum::extract::DefaultBodyLimit::max(4096))
         .route(
             "/app.js",
             get(|| async {
@@ -110,13 +141,18 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let s = Arc::new(Service {
-        checks: metrics::config()?,
+        registry: Mutex::new(registry::Registry::open(
+            "/data/registry.json".into(),
+            include_str!("../deploy/checks.json"),
+        )?),
+        refresh: Default::default(),
         db: pool(&env::var("IAM_DB")?),
         identity: pool(&env::var("IDENTITY_DB")?),
         client,
         secret: env::var("OIDC_SECRET")?,
         auth: Mutex::default(),
         data: Mutex::default(),
+        public_cache: Mutex::default(),
     });
     anyhow::ensure!(s.secret.len() >= 32);
     if env::args().nth(1).as_deref() == Some("--verify") {
@@ -126,7 +162,7 @@ async fn main() -> anyhow::Result<()> {
                 .map_err(|_| anyhow::anyhow!("db check"))?
         );
         metrics::collect(&s).await;
-        let data = s.data.lock().unwrap().snapshot(now());
+        let data = snapshot(&s, true);
         anyhow::ensure!(
             data["host"].is_object()
                 && data["samples"][0]["ms"]
@@ -151,17 +187,21 @@ mod tests {
     async fn private_even_when_database_offline() {
         let db = pool("postgres://localhost/test");
         let app = routes(Arc::new(Service {
-            checks: vec![],
+            registry: Mutex::new(registry::Registry::test()),
+            refresh: Default::default(),
             db: db.clone(),
             identity: db,
             client: reqwest::Client::new(),
             secret: String::new(),
             auth: Mutex::default(),
             data: Mutex::default(),
+            public_cache: Mutex::default(),
         }));
         for (path, code) in [
-            ("/", 303),
-            ("/api/status", 401),
+            ("/", 200),
+            ("/api/status", 200),
+            ("/api/admin", 401),
+            ("/api/checks", 401),
             ("/login", 303),
             ("/health/live", 200),
             ("/callback?state=x&code=x&iss=x", 403),

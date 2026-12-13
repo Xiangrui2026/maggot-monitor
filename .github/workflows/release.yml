@@ -28,6 +28,9 @@ jobs:
           REVISION=test docker compose -f deploy/compose.yaml config --quiet
       - run: cargo +1.98.0 clippy --locked --all-targets -- -D warnings
       - run: cargo +1.98.0 test --locked
+      - run: cargo +1.98.0 test --locked management_flow -- --ignored
+        env:
+          MONITOR_TEST_DB: postgresql://postgres:disposable-ci@localhost/postgres
   build:
     runs-on: ubuntu-latest
     steps:

@@ -10,11 +10,14 @@ function size(n){
   while(n>=1024 && unit<4){n/=1024; unit++}
   return Number(n.toFixed(1))+' '+['B','KiB','MiB','GiB','TiB'][unit];
 }
-let minutes=15,data,timer,request,denied=false;
+let minutes=15,data,timer,request,admin=false,busy=false;
+let candidate=document.body.dataset.session==='1';
+const form=$('new-check');
 const label={ok:'正常',warn:'待确认',bad:'异常',missing:'缺测'};
 function states(samples,i){
   let bad=false,streak=0,last=0;
   return samples.map(s=>{
+    if(s.ms[i]===-1){streak=0;bad=false;return 'missing'}
     if(s.t-last>45){bad=false;streak=0}
     last=s.t;
     const failed=s.ms[i]==null;
@@ -38,6 +41,7 @@ function render(){
   const {host:h,now,names,samples,last}=data;
   const problems=[],events=[];
   let serious=false;
+  if(admin){
   const stats=node('div','','resources');
   const cpu=sustained(samples,v=>v.cpu>=90),mem=sustained(samples,v=>v.available<=v.mem*.1);
   function meter(name,value,info,hot){
@@ -58,11 +62,14 @@ function render(){
   net.append(node('span','↓ 接收 '+size(h?.rx)+'/s'),node('span','↑ 发送 '+size(h?.tx)+'/s'));
   if(h)net.append(node('span','已运行 '+Math.floor(h.uptime/86400)+' 天 '+Math.floor(h.uptime/3600)%24+' 小时','muted'));
   $('stats').replaceChildren(stats,net);
+  renderManagement();
+  }
   const start=now-minutes*60;
   const scale=node('div','','service scale'),axis=node('div','','line');
   axis.append(node('span',time(start,true)),node('span',time(now,true)));
-  scale.append(node('span','检查项'),node('span','当前'),axis,node('span','耗时'));
-  $('services').replaceChildren(scale);
+  scale.append(node('span','检查项'),node('span','当前'),axis);
+  if(admin)scale.append(node('span','耗时'));
+  $('services').replaceChildren(...(names.length?[scale]:[]));
   names.forEach((name,i)=>{
     const state=states(samples,i);
     const latest=samples.at(-1);
@@ -78,63 +85,151 @@ function render(){
     for(let j=0;j<30;j++){
       const t=start+step*j;
       const values=state.filter((_,k)=>samples[k].t>t && samples[k].t<=t+step);
-      const v=values.includes('bad')?'bad':values.includes('warn')?'warn':values.length<step/15?'missing':'ok';
+      const v=values.includes('bad')?'bad':values.includes('warn')?'warn':values.includes('missing')||values.length<step/15?'missing':'ok';
       const tick=node('span','','tick '+v);
       tick.title=time(t)+' – '+time(t+step)+' '+label[v];
       line.append(tick);
     }
     const ms=current==='missing'?null:latest.ms[i];
-    row.append(node('strong',name),node('span','● '+label[current],current),line,node('span',ms==null?'—':ms+' ms'));
+    row.append(node('strong',name),node('span','● '+label[current],current),line);
+    if(admin)row.append(node('span',ms==null?'—':ms+' ms'));
     $('services').append(row);
   });
+  if(admin){
   $('events').replaceChildren();
   if(!events.length)$('events').append(node('div','暂无服务状态变化','event muted'));
   for(const [t,msg,cls] of events.sort((a,b)=>b[0]-a[0]).slice(0,20)){
     const row=node('div','','event');row.append(node('time',time(t)),node('span',msg,cls));$('events').append(row);
   }
+  }
   $('notice').className=serious?'bad':problems.length?'warn':'';
-  $('notice').textContent=problems.join(' · ')||'全部 '+names.length+' 项服务正常，主机资源充足';
+  $('notice').textContent=problems.join(' · ')||(names.length?'全部 '+names.length+' 项服务正常'+(admin?'，主机资源充足':''):'暂无监控服务');
   $('updated').textContent='更新于 '+time(now)+' · 每 15 秒刷新';
   $('dashboard').hidden=false;
 }
+
+function mode(active){
+  admin=active;
+  $('title').textContent=active?'服务器监控':'服务状态';
+  $('dashboard').classList.toggle('admin',active);
+  for(const id of ['account','logout','stats','history','manage'])$(id).hidden=!active;
+  $('login').hidden=active;
+  if(!active){
+    for(const id of ['stats','events','checks','result','grant','token-result'])$(id).replaceChildren();
+    form.reset();updateKind();hideKey();
+  }
+}
+function access(message){
+  $('access').hidden=false;$('access').textContent=message;
+}
 function clear(){
   data=null;$('dashboard').hidden=true;$('updated').textContent='';
-  for(const id of ['stats','services','events'])$(id).replaceChildren();
-  $('notice').textContent='';
+  $('services').replaceChildren();$('notice').textContent='';mode(false);
 }
 function stop(){
   clearTimeout(timer);request?.abort();request=null;clear();
 }
 async function refresh(){
-  if(document.hidden||denied||request)return;
+  if(document.hidden||request)return;
   clearTimeout(timer);
   const c=request=new AbortController();$('refresh').disabled=true;
-  const limit=setTimeout(()=>c.abort(),8000);
+  const limit=setTimeout(()=>c.abort(),9000);
+  const get=path=>fetch(path,{cache:'no-store',signal:c.signal});
   try{
-    const r=await fetch('/api/status',{cache:'no-store',signal:c.signal});
-    if(c!==request)return;
-    if(r.status===401||r.status===403){
-      denied=true;clear();$('notice').className='bad';
-      const login=node('a','重新登录');login.href='/login';
-      $('notice').append(r.status===403?'Permission denied · ':'会话已过期 · ',login);return;
+    let r;
+    if(candidate){
+      r=await get('/api/admin');
+      if(c!==request)return;
+      if(!r.ok){
+        clear();
+        if([401,403].includes(r.status))candidate=false;
+        access(r.status===403?'Permission denied · 仅显示公开状态':r.status===401?'登录已过期，当前显示公开状态':'管理数据暂不可用，当前显示公开状态');
+      }
     }
+    const full=Boolean(r?.ok);
+    if(!full)r=await get('/api/status');
     if(!r.ok)throw Error();
     const result=await r.json();
-    if(c===request){data=result;render()}
+    if(c!==request)return;
+    if(!full)for(const sample of result.samples)sample.ms=sample.up;
+    if(full)$('access').hidden=true;
+    mode(full);data=result;render();
   }catch{
     if(c===request){clear();$('notice').className='bad';$('notice').textContent='暂时无法获取数据，15 秒后重试'}
   }finally{
     clearTimeout(limit);
-    if(c===request){request=null;$('refresh').disabled=denied;if(!denied)timer=setTimeout(refresh,15000)}
+    if(c===request){request=null;$('refresh').disabled=false;timer=setTimeout(refresh,15000)}
   }
 }
+function updateKind(){
+  const kind=form.elements.kind.value;
+  const field=form.elements.target;
+  $('target-label').hidden=field.disabled=kind==='database';
+  $('target-caption').textContent=kind==='tcp'?'主机和端口':'检查地址';
+  field.placeholder=kind==='tcp'?'example.org:443':'https://example.org/health';
+}
+function hideKey(){$('secret').hidden=true;$('key').value=''}
+function renderManagement(){
+  $('count').textContent=data.checks.length+' / 32';
+  $('checks').replaceChildren();
+  for(const check of data.checks){
+    const row=node('div','','row'),description=node('div');
+    description.append(node('strong',check.name),node('div',check.url||check.address||'IAM 数据库 · SELECT 1','muted'));
+    const remove=node('button','删除');
+    remove.setAttribute('aria-label','删除 '+check.name);
+    remove.onclick=()=>{
+      if(confirm('停止监控「'+check.name+'」？这不会关闭实际服务。'))mutate('/api/checks/'+check.id,'DELETE');
+    };
+    row.append(description,remove);$('checks').append(row);
+  }
+  $('issue').textContent=data.tokenUntil?'重新生成令牌':'生成令牌';
+  $('revoke').hidden=!data.tokenUntil;
+  $('grant').textContent=data.tokenUntil?'到期时间 '+new Date(data.tokenUntil*1000).toLocaleString():'尚未启用';
+  if(!data.tokenUntil)hideKey();
+}
+async function mutate(url,method,payload){
+  if(busy||!admin)return;
+  busy=true;
+  const token=url==='/api/token';
+  const out=$(token?'token-result':'result');
+  out.textContent='正在保存…';out.className='muted';
+  if(token)hideKey();
+  clearTimeout(timer);request?.abort();request=null;
+  try{
+    const r=await fetch(url,{method,headers:{'X-Monitor-Request':'1','Content-Type':'application/json'},body:JSON.stringify(payload),signal:AbortSignal.timeout(10000)});
+    if(!admin)return;
+    if([401,403].includes(r.status)){candidate=false;clear();access('Permission denied · 仅显示公开状态');return}
+    if(!r.ok)throw Error(({409:'名称重复或检查项已达 32 个',404:'服务已被删除',422:'请检查名称和目标地址，仅允许公网目标和预设的内部服务',400:'请求格式无效'})[r.status]||'保存失败，请刷新后重试');
+    if(token && method==='POST'){
+      const value=await r.json();
+      if(!admin)return;
+      $('key').value=value.token;$('secret').hidden=false;$('key').select();
+    }
+    if(payload){form.reset();updateKind()}
+    out.className='ok';
+    out.textContent=token?(method==='POST'?'已生成新令牌':'令牌已撤销'):(payload?'服务已添加':'已停止监控');
+  }catch(e){if(admin){out.className='bad';out.textContent=e.message}}
+  finally{busy=false;request?.abort();request=null;refresh()}
+}
+form.elements.kind.onchange=updateKind;
+form.onsubmit=e=>{
+  e.preventDefault();
+  const kind=form.elements.kind.value,target=form.elements.target.value.trim();
+  const payload={kind,name:form.elements.name.value.trim()};
+  if(kind==='http')payload.url=target;
+  if(kind==='tcp')payload.address=target;
+  mutate('/api/checks','POST',payload);
+};
+$('issue').onclick=()=>{if(!data.tokenUntil||confirm('重新生成会立即撤销原令牌，是否继续？'))mutate('/api/token','POST')};
+$('revoke').onclick=()=>{if(confirm('立即撤销自动化令牌？'))mutate('/api/token','DELETE')};
 document.querySelectorAll('[data-min]').forEach(b=>b.onclick=()=>{
   minutes=Number(b.dataset.min);
   document.querySelectorAll('[data-min]').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));
   render();
 });
 $('refresh').onclick=refresh;
-document.addEventListener('visibilitychange',()=>{if(!denied)document.hidden?stop():refresh()});
+document.addEventListener('visibilitychange',()=>document.hidden?stop():refresh());
 window.addEventListener('pagehide',stop);
 window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+if(location.search==='?denied'){access('Permission denied · 仅显示公开状态');history.replaceState(null,'','/')}
 refresh();

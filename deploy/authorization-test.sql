@@ -36,3 +36,5 @@ BEGIN
  ASSERT NOT has_table_privilege('monitor_read','native_sessions','SELECT');
 END;
 $$;
+UPDATE subject_attributes SET app_id='status';
+UPDATE native_sessions SET deadline=extract(epoch from now())+3600;
