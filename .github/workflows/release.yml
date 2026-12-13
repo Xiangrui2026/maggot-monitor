@@ -1,0 +1,66 @@
+name: Monitor CI and CD
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy
+      - run: cargo +1.98.0 fmt --check
+      - run: node --check web/app.js && bash -n deploy/bootstrap.sh
+      - run: cargo +1.98.0 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.98.0 test --locked
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y musl-tools
+          rustup toolchain install 1.98.0 --profile minimal --target x86_64-unknown-linux-musl
+      - run: cargo +1.98.0 build --release --locked --target x86_64-unknown-linux-musl
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: target/x86_64-unknown-linux-musl/release/maggot-monitor
+          retention-days: 1
+  publish:
+    needs: [test, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    permissions:
+      contents: write
+
+    runs-on: ubuntu-latest
+    concurrency:
+      group: monitor-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux
+          path: target/x86_64-unknown-linux-musl/release
+      - name: Promote tested binary to the VPS pull channel
+        run: |
+          set -euo pipefail
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_INDEX_FILE="$RUNNER_TEMP/release.index"
+          git read-tree --empty
+          git update-index --add --cacheinfo 100755,"$(git hash-object -w target/x86_64-unknown-linux-musl/release/maggot-monitor)",monitor
+          git update-index --add --cacheinfo 100644,"$(git hash-object -w deploy/checks.json)",checks.json
+          git update-index --add --cacheinfo 100644,"$(echo "$GITHUB_SHA" | git hash-object -w --stdin)",revision
+          parent=()
+          if git ls-remote --exit-code origin refs/heads/production; then
+            git fetch --depth=1 origin production
+            parent=(-p FETCH_HEAD)
+          fi
+          release=$(git commit-tree "$(git write-tree)" "${parent[@]}" -m "Deploy $GITHUB_SHA")
+          git push origin "$release:refs/heads/production"

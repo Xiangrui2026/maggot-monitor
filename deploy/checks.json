@@ -1,0 +1,5 @@
+[
+  {"name":"IAM 门户","kind":"http","url":"http://maggot-iam-web:3000/health/ready"},
+  {"name":"身份服务","kind":"http","url":"http://maggot-native:8080/health/ready"},
+  {"name":"PostgreSQL","kind":"database"}
+]
