@@ -1,0 +1,41 @@
+services:
+  monitor:
+    image: maggot-monitor:${REVISION:?}
+    entrypoint: ["/monitor"]
+    user: "65532:65532"
+    restart: unless-stopped
+    stop_grace_period: 2s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 48m
+    pids_limit: 32
+    cpus: 0.25
+    env_file: [service.env]
+    environment:
+      INTERFACE: eth0
+    volumes:
+      - /proc/stat:/host/stat:ro
+      - /proc/loadavg:/host/loadavg:ro
+      - /proc/meminfo:/host/meminfo:ro
+      - /proc/uptime:/host/uptime:ro
+      - /proc/1/net/dev:/host/dev:ro
+      - ./empty:/host/root:ro
+    healthcheck:
+      test: ["CMD","/monitor","--check"]
+      interval: 15s
+      start_interval: 2s
+      start_period: 8s
+      retries: 3
+      timeout: 6s
+    networks:
+      database:
+      ingress:
+        aliases: [maggot-monitor]
+networks:
+  database:
+    external: true
+    name: maggot-iam_database
+  ingress:
+    external: true
+    name: maggot-iam-ingress

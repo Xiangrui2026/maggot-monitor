@@ -14,6 +14,7 @@ db maggot_iam <<SQL
 BEGIN;
 CREATE ROLE monitor_read LOGIN PASSWORD '$pass' CONNECTION LIMIT 6;
 ALTER ROLE monitor_read SET statement_timeout = '2s';
+GRANT CONNECT ON DATABASE maggot_iam,native_identity TO monitor_read;
 INSERT INTO applications(id,name) VALUES ('status','Maggot Monitor');
 INSERT INTO scope_types VALUES ('status','application'),('status','organization');
 INSERT INTO attribute_definitions VALUES ('status','subject','status-admin','boolean');

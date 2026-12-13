@@ -1,0 +1,11 @@
+[Unit]
+Description=Maggot Monitor release and ingress
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/maggot-monitor
+ExecStart=/bin/bash /opt/maggot-monitor/promote.sh
+ExecStartPost=/bin/bash /opt/maggot-monitor/ingress.sh
+TimeoutStartSec=150

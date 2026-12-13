@@ -9,11 +9,23 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: disposable-ci
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 4s --health-timeout 3s --health-retries 12
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install 1.98.0 --profile minimal --component rustfmt,clippy
       - run: cargo +1.98.0 fmt --check
-      - run: node --check web/app.js && bash -n deploy/bootstrap.sh
+      - run: |
+          node --check web/app.js
+          for f in deploy/*.sh; do bash -n "$f"; done
+          psql postgresql://postgres:disposable-ci@localhost/postgres -v ON_ERROR_STOP=1 -f deploy/authorization-test.sql
+          touch deploy/service.env
+          REVISION=test docker compose -f deploy/compose.yaml config --quiet
       - run: cargo +1.98.0 clippy --locked --all-targets -- -D warnings
       - run: cargo +1.98.0 test --locked
   build:

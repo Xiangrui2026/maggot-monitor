@@ -3,3 +3,6 @@
 *.pem
 *.key
 /secrets/
+service.env*
+github
+known_hosts
