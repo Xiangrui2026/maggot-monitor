@@ -36,7 +36,9 @@ python monitorctl.py delete <检查项ID>
 
 推送 main 后，GitHub Actions 运行格式检查、Clippy、Rust 测试、PostgreSQL 授权回归与静态 Linux 构建。全部通过后更新 production 分支中的程序、初始检查器配置与源码 SHA。VPS 上的 maggot-monitor.timer 每两分钟用仓库只读部署密钥检查更新。程序在只读容器内运行，只有 /data 配置目录允许持久写入，健康检查失败时恢复上一版。宿主机脚本、数据库结构和密钥不随代码推送自动覆盖。
 
-生产目录为 `/opt/maggot-monitor`。一次性初始化使用 deploy/bootstrap.sh 注册应用、属性、初始账号和数据库函数，deploy/oidc.sh 注册客户端，须在已有的 Maggot IAM 原生身份服务环境运行。日常更新不要重新初始化。部署脚本和 Compose 配置由主机管理员维护，配置变更后需同步到生产目录。除配置目录外，容器只读挂载指定的 proc 指标文件与位于根分区的空目录，无 Docker socket，无宿主机端口。默认采集 eth0。
+生产目录为 `/opt/maggot-monitor`。一次性初始化使用 deploy/bootstrap.sh 注册应用、属性、初始账号和数据库函数，deploy/oidc.sh 注册客户端，须在已有的 Maggot IAM 原生身份服务环境运行。日常更新不要重新初始化。部署脚本和 Compose 配置由主机管理员维护，配置变更后需同步到生产目录。除配置目录外，容器只读挂载指定的 proc 指标文件与位于根分区的空目录，无 Docker socket，无宿主机端口。网卡流量从只读的 `/sys/class/net/eth0/statistics` 读取，只使用 `rx_bytes` 与 `tx_bytes`。其他网卡可在宿主机服务环境中将 `MONITOR_NET_STATS` 设为对应的统计目录。
+
+重启后，部署脚本先用本地已验证的镜像恢复容器和 HTTPS 路由，再拉取远端版本。网卡暂时缺失时，服务用空目录启动，保留其余主机指标和全部可用性检查。网卡就绪后下轮检查会重新挂载。若内核拒绝挂载，脚本只降级一次，避免反复重建。排除挂载故障后，在生产目录执行 `touch network-pending` 并启动 `maggot-monitor.service` 即可重试。下方 `--verify` 会严格检查流量计数器、主机采样、依赖与数据库授权。
 
 ```sh
 systemctl list-timers maggot-monitor.timer
@@ -44,4 +46,4 @@ journalctl -u maggot-monitor.service -n 30
 docker exec maggot-monitor-monitor-1 /monitor --verify
 ```
 
-本地验证用 `cargo test --locked` 和 `node --check web/app.js`。deploy/authorization-test.sql 只供一次性空白测试库使用。IAM 故障时仍显示公开状态。整台服务器离线时本站无法访问。
+本地验证用 `cargo test --locked`、`node --check web/app.js` 和 `bash tests/recovery.sh`。deploy/authorization-test.sql 只供一次性空白测试库使用。IAM 故障时仍显示公开状态。整台服务器离线时本站无法访问。

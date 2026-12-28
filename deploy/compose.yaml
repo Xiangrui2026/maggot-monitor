@@ -12,15 +12,18 @@ services:
     pids_limit: 32
     cpus: 0.25
     env_file: [service.env]
-    environment:
-      INTERFACE: eth0
     volumes:
       - ./data:/data
       - /proc/stat:/host/stat:ro
       - /proc/loadavg:/host/loadavg:ro
       - /proc/meminfo:/host/meminfo:ro
       - /proc/uptime:/host/uptime:ro
-      - /proc/1/net/dev:/host/dev:ro
+      - type: bind
+        source: ${MONITOR_NET_STATS:-/sys/class/net/eth0/statistics}
+        target: /host/network
+        read_only: true
+        bind:
+          create_host_path: false
       - ./empty:/host/root:ro
     healthcheck:
       test: ["CMD","/monitor","--check"]

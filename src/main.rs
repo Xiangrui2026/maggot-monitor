@@ -161,6 +161,7 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .map_err(|_| anyhow::anyhow!("db check"))?
         );
+        anyhow::ensure!(metrics::network().is_some(), "missing network counters");
         metrics::collect(&s).await;
         let data = snapshot(&s, true);
         anyhow::ensure!(

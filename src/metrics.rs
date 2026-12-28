@@ -57,8 +57,7 @@ struct Host {
 struct Counters {
     ticks: u64,
     idle: u64,
-    rx: u64,
-    tx: u64,
+    net: Option<(u64, u64)>,
     t: u64,
 }
 #[cfg(target_os = "linux")]
@@ -77,8 +76,27 @@ fn disk() -> Option<(u64, u64)> {
 fn disk() -> Option<(u64, u64)> {
     None
 }
+fn read(name: &str) -> Option<String> {
+    fs::read_to_string(format!("/host/{name}")).ok()
+}
+
+pub fn network() -> Option<(u64, u64)> {
+    let rx = read("network/rx_bytes")?.trim().parse().ok()?;
+    let tx = read("network/tx_bytes")?.trim().parse().ok()?;
+    Some((rx, tx))
+}
+
 fn host(prev: &mut Option<Counters>) -> Option<Host> {
-    let read = |s: &str| fs::read_to_string(format!("/host/{s}")).ok();
+    sample_host(prev, read, disk()?, network(), now())
+}
+
+fn sample_host(
+    prev: &mut Option<Counters>,
+    read: impl Fn(&str) -> Option<String>,
+    (disk, free): (u64, u64),
+    net: Option<(u64, u64)>,
+    t: u64,
+) -> Option<Host> {
     let stat = read("stat")?;
     let parts = stat
         .lines()
@@ -99,21 +117,12 @@ fn host(prev: &mut Option<Counters>) -> Option<Host> {
             .ok()?
             .checked_mul(1024)
     };
-    let iface = env::var("INTERFACE").unwrap_or_else(|_| "eth0".to_string());
-    let dev = read("dev")?;
-    let mut net = dev
-        .lines()
-        .find_map(|s| s.trim().split_once(':').filter(|(k, _)| *k == iface))?
-        .1
-        .split_whitespace();
     let raw = Counters {
         ticks: parts.iter().sum(),
         idle: parts.get(3)? + parts.get(4)?,
-        rx: net.next()?.parse().ok()?,
-        tx: net.nth(7)?.parse().ok()?,
-        t: now(),
+        net,
+        t,
     };
-    let (disk, free) = disk()?;
     let mut v = Host {
         cores: stat
             .lines()
@@ -128,9 +137,11 @@ fn host(prev: &mut Option<Counters>) -> Option<Host> {
         ..Host::default()
     };
     if let Some(old) = prev.as_ref() {
-        if let Some(dt) = raw.t.checked_sub(old.t).filter(|x| *x > 0) {
-            v.rx = raw.rx.checked_sub(old.rx).map(|n| n / dt);
-            v.tx = raw.tx.checked_sub(old.tx).map(|n| n / dt);
+        if let Some(dt) = raw.t.checked_sub(old.t).filter(|x| *x > 0)
+            && let (Some((rx, tx)), Some((old_rx, old_tx))) = (raw.net, old.net)
+        {
+            v.rx = rx.checked_sub(old_rx).map(|n| n / dt);
+            v.tx = tx.checked_sub(old_tx).map(|n| n / dt);
         }
         if let Some(total) = raw.ticks.checked_sub(old.ticks).filter(|x| *x > 0) {
             v.cpu = raw
@@ -226,6 +237,37 @@ pub async fn run(s: App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_or_reset_network_does_not_drop_other_host_metrics() {
+        let mut prev = None;
+        let mut sample = |t, net| {
+            sample_host(
+                &mut prev,
+                |name| match name {
+                    "stat" => Some(format!("cpu  {t} 0 0 {t} 0 0 0 0\ncpu0 0\n")),
+                    "meminfo" => Some("MemTotal: 1024 kB\nMemAvailable: 512 kB\n".into()),
+                    "loadavg" => Some("0.30 0.25 0.10".into()),
+                    "uptime" => Some("123.12 45".into()),
+                    _ => None,
+                },
+                (100, 50),
+                net,
+                t,
+            )
+            .unwrap()
+        };
+        assert_eq!(sample(10, Some((100, 200))).rx, None);
+        let missing = sample(20, None);
+        assert_eq!((missing.rx, missing.tx), (None, None));
+        assert_eq!(missing.cpu, Some(50.0));
+        assert_eq!((missing.available, missing.free), (512 * 1024, 50));
+        assert_eq!(sample(30, Some((300, 400))).tx, None);
+        let live = sample(40, Some((350, 480)));
+        assert_eq!((live.rx, live.tx), (Some(5), Some(8)));
+        let reset = sample(50, Some((1, 2)));
+        assert_eq!((reset.rx, reset.tx), (None, None));
+    }
+
     #[test]
     fn bounded_and_private() {
         let mut h = History::default();
